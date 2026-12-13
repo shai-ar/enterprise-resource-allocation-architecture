@@ -1,5 +1,6 @@
 """Concurrent booking invariants, tenant isolation, and retry behavior."""
 import sqlite3
+from contextlib import closing
 import tempfile
 import threading
 import unittest
@@ -16,12 +17,12 @@ class BookingConcurrencyTests(unittest.TestCase):
         self.booking = Booking(self.path)
 
     def seed(self, tenant, room, available):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("INSERT INTO inventory VALUES (?, ?, ?)",
                        (tenant, room, available))
 
     def inspect(self, tenant):
-        with sqlite3.connect(self.path) as db:
+        with closing(sqlite3.connect(self.path)) as db, db:
             available = db.execute(
                 "SELECT available FROM inventory WHERE tenant = ?", (tenant,)
             ).fetchone()[0]
@@ -76,6 +77,15 @@ class BookingConcurrencyTests(unittest.TestCase):
         self.assertEqual(ok, ["same"] * 10)
         self.assertEqual(failed, [])
         self.assertEqual(self.inspect("tenant"), (1, 1))
+
+    def test_reservation_insert_failure_rolls_back_inventory(self):
+        self.seed("tenant", "room", 1)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("CREATE TRIGGER reject_booking BEFORE INSERT ON reservations "
+                       "BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.booking.reserve("tenant", "key", "room")
+        self.assertEqual(self.inspect("tenant"), (1, 0))
 
     def test_tenants_do_not_share_inventory_or_request_keys(self):
         self.seed("first", "room", 1)
