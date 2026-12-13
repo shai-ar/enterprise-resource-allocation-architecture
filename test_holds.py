@@ -1,10 +1,11 @@
 """Regression and concurrency tests for the standalone hold model."""
+import sqlite3
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 
-from holds import Holds
+from holds import Holds, MAX_SQLITE_INTEGER
 
 
 class HoldTests(unittest.TestCase):
@@ -79,8 +80,9 @@ class HoldTests(unittest.TestCase):
         lock = threading.Lock()
 
         def run(index):
-            db = Holds(self.path)
+            db = None
             try:
+                db = Holds(self.path)
                 barrier.wait(timeout=10)
                 result = db.hold(f"request-{index}", "room", 0, 30)
                 with lock:
@@ -89,7 +91,8 @@ class HoldTests(unittest.TestCase):
                 with lock:
                     errors.append(exc)
             finally:
-                db.close()
+                if db is not None:
+                    db.close()
 
         threads = [threading.Thread(target=run, args=(i,)) for i in range(12)]
         for t in threads:
@@ -101,6 +104,40 @@ class HoldTests(unittest.TestCase):
         self.assertEqual(sum(successes), 3)
         self.assertEqual(self.available(), 0)
         self.assertEqual(self.h.db.execute("SELECT count(*) FROM holds").fetchone()[0], 3)
+
+    def test_integer_bounds(self):
+        for count in (MAX_SQLITE_INTEGER + 1, True, -1):
+            with self.assertRaises(ValueError):
+                self.h.seed("room", count)
+        self.h.seed("room", 1)
+        for now, ttl in ((MAX_SQLITE_INTEGER, 1), (MAX_SQLITE_INTEGER + 1, 1)):
+            with self.assertRaises(ValueError):
+                self.h.hold("key", "room", now, ttl)
+        with self.assertRaises(ValueError):
+            self.h.expire(MAX_SQLITE_INTEGER + 1)
+        self.assertEqual(self.available(), 1)
+
+    def test_insert_failure_rolls_back_decrement(self):
+        self.h.seed("room", 1)
+        self.h.db.execute(
+            "CREATE TRIGGER reject_hold BEFORE INSERT ON holds "
+            "BEGIN SELECT RAISE(ABORT, 'injected failure'); END"
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.h.hold("key", "room", 0, 10)
+        self.assertEqual(self.available(), 1)
+        self.assertEqual(self.h.db.execute("SELECT count(*) FROM holds").fetchone()[0], 0)
+        self.h.db.execute("DROP TRIGGER reject_hold")
+        self.assertTrue(self.h.hold("key", "room", 0, 10))
+
+    def test_expiry_overflow_rolls_back(self):
+        self.h.seed("room", 1)
+        self.assertTrue(self.h.hold("key", "room", 0, 10))
+        self.h.db.execute("UPDATE stock SET available = ?", (MAX_SQLITE_INTEGER,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.h.expire(10)
+        self.assertEqual(self.available(), MAX_SQLITE_INTEGER)
+        self.assertEqual(self.h.db.execute("SELECT count(*) FROM holds").fetchone()[0], 1)
 
     def test_retry_after_reopen(self):
         self.h.seed("room", 1)
