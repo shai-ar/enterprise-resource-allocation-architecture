@@ -1,11 +1,13 @@
 """Transactional, idempotent inventory holds for synthetic travel inventory.
 
 This standalone reference model intentionally omits authentication and tenant identity.
-A single SQLite writer serializes inventory mutations; the database clock is supplied
+A single SQLite writer serializes inventory mutations; the clock is supplied
 by the caller to make expiry behavior deterministic in tests.
 """
 
 import sqlite3
+
+MAX_SQLITE_INTEGER = (1 << 63) - 1
 
 
 class Holds:
@@ -13,7 +15,14 @@ class Holds:
 
     def __init__(self, path):
         self.db = sqlite3.connect(path, timeout=10, isolation_level=None)
-        self.db.execute("PRAGMA busy_timeout = 10000")
+        try:
+            self._initialize()
+        except BaseException:
+            self.db.close()
+            raise
+
+    def _initialize(self):
+        self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript(
             "CREATE TABLE IF NOT EXISTS stock("
             "id TEXT PRIMARY KEY, available INTEGER NOT NULL CHECK(available >= 0));"
@@ -21,7 +30,7 @@ class Holds:
             "id TEXT PRIMARY KEY, item TEXT NOT NULL, expires INTEGER NOT NULL, "
             "FOREIGN KEY(item) REFERENCES stock(id));"
         )
-        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.execute("CREATE INDEX IF NOT EXISTS holds_expiry ON holds(expires)")
 
     @staticmethod
     def _identifier(value):
@@ -29,7 +38,7 @@ class Holds:
 
     @staticmethod
     def _clock(value):
-        return type(value) is int and value >= 0
+        return type(value) is int and 0 <= value <= MAX_SQLITE_INTEGER
 
     def _release_expired(self, now):
         """Release expired holds inside an existing write transaction."""
@@ -38,13 +47,16 @@ class Holds:
         ).fetchall()
         for key, item in rows:
             self.db.execute("DELETE FROM holds WHERE id = ?", (key,))
-            self.db.execute(
-                "UPDATE stock SET available = available + 1 WHERE id = ?", (item,)
-            )
+            changed = self.db.execute(
+                "UPDATE stock SET available = available + 1 "
+                "WHERE id = ? AND available < ?", (item, MAX_SQLITE_INTEGER)
+            ).rowcount
+            if changed != 1:
+                raise sqlite3.IntegrityError("cannot restore held inventory")
         return len(rows)
 
     def seed(self, item, count):
-        if not self._identifier(item) or type(count) is not int or count < 0:
+        if not self._identifier(item) or not self._clock(count):
             raise ValueError("invalid stock")
         with self.db:
             self.db.execute("INSERT INTO stock VALUES (?, ?)", (item, count))
@@ -58,7 +70,7 @@ class Holds:
         """
         if (not self._identifier(key) or not self._identifier(item)
                 or not self._clock(now) or type(ttl) is not int
-                or not 0 < ttl <= 3600):
+                or not 0 < ttl <= 3600 or now > MAX_SQLITE_INTEGER - ttl):
             raise ValueError("invalid hold")
         self.db.execute("BEGIN IMMEDIATE")
         try:
