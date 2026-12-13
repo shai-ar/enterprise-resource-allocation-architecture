@@ -5,6 +5,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -14,5 +15,5 @@ jobs:
           python-version: '3.12'
       - run: python3 -m unittest discover -v
       - run: python3 -m pip install bandit==1.8.6
-      - run: python3 -m bandit booking.py -ll -f json -o /tmp/bandit.json
+      - run: python3 -m bandit booking.py holds.py -ll -f json -o /tmp/bandit.json
       - run: python3 -c 'import json,sys; sys.exit(bool(json.load(open("/tmp/bandit.json"))["errors"]))'
