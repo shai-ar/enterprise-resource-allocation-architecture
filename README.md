@@ -1,5 +1,7 @@
 # Secure Travel Architecture
 
+Part of the [Engineering Portfolio](https://github.com/shai-ar/engineering-portfolio). See the [engineering lessons](https://github.com/shai-ar/engineering-portfolio/tree/main/lessons) and [related case study](https://github.com/shai-ar/engineering-portfolio/blob/main/docs/travel.md) for the learning path, shared evidence and reproduction. This repository retains the original domain reference implementation and its tests.
+
 **A runnable, synthetic reference for transaction-safe reservations and expiring inventory holds.** Designed to demonstrate concurrency engineering, idempotent API semantics, security-conscious development and explicit architectural trade-offs — not to provide a production travel platform.
 
 ```sh
