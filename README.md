@@ -33,7 +33,7 @@ Each model uses a separate database. A conditional update guards the last unit a
 
 ## Enterprise integration decisions
 
-A shared allocation service needs verified identity, tenant isolation for holds, a trusted clock and a retention policy for request keys. [Issue 8](https://github.com/shai-ar/secure-travel-architecture/issues/8) tracks atomic confirmation and cancellation across the two models. A hold currently cannot be converted to a durable allocation in one transaction.
+A shared allocation service needs verified identity, tenant isolation for holds, a trusted clock and a retention policy for request keys. [Issue 8](https://github.com/shai-ar/enterprise-resource-allocation-architecture/issues/8) tracks atomic confirmation and cancellation across the two models. A hold currently cannot be converted to a durable allocation in one transaction.
 
 Before selecting a deployment architecture, measure contention and recovery under expected load. Row-level locking can isolate independent resource pools. A transactional outbox can coordinate downstream events with local commits. Distributed failover, authentication and external delivery remain outside the tests.
 
