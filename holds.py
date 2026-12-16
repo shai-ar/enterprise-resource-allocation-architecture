@@ -1,4 +1,4 @@
-"""Transactional, idempotent inventory holds for synthetic travel inventory.
+"""Transactional, idempotent inventory holds for synthetic resource pools.
 
 This standalone reference model intentionally omits authentication and tenant identity.
 A single SQLite writer serializes inventory mutations; the clock is supplied
