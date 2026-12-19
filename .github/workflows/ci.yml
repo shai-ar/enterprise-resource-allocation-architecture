@@ -15,5 +15,5 @@ jobs:
           python-version: '3.12'
       - run: python3 -m unittest discover -v
       - run: python3 -m pip install bandit==1.8.6
-      - run: python3 -m bandit booking.py holds.py -ll -f json -o /tmp/bandit.json
+      - run: python3 -m bandit booking.py holds.py lifecycle.py lifecycle_demo.py -ll -f json -o /tmp/bandit.json
       - run: python3 -c 'import json,sys; sys.exit(bool(json.load(open("/tmp/bandit.json"))["errors"]))'
