@@ -18,6 +18,7 @@ python -m unittest discover -v
 |---|---|---|
 | [Durable allocation](booking.py) | A tenant and request key identify one allocation. A retry consumes no additional capacity. A changed target conflicts. | [Replay and isolation](test_booking.py) · [Concurrent writers](test_booking_concurrency.py) |
 | [Temporary hold](holds.py) | A retry preserves the deadline. Expiry returns capacity once. A failed insert rolls back the decrement. | [Expiry and rollback](test_holds.py) · [State machine](docs/holds.md) |
+| [Integrated lifecycle](lifecycle.py) | Tenant-scoped request keys, atomic terminal transitions, quantity conservation and a durable transition history. | [Lifecycle tests](test_lifecycle.py) · [ADR-002](docs/adr-002-reservation-lifecycle.md) |
 
 ## Transaction boundaries
 
@@ -29,11 +30,13 @@ flowchart LR
     Hold --> B[(Capacity and deadlines)]
 ```
 
-Each model uses a separate database. A conditional update guards the last unit and a uniqueness constraint protects the request key. SQLite serializes writers, which simplifies rollback but limits concurrent writes across unrelated resources. The original `Booking.reserve` interface calls the target a `room`. It represents a resource identifier in the synthetic model.
+The original models use separate databases. The integrated lifecycle uses a fresh, versioned database with a common reservation and inventory transaction boundary. A conditional update guards the last unit and a uniqueness constraint protects the request key. SQLite serializes writers, which simplifies rollback but limits concurrent writes across unrelated resources. The original `Booking.reserve` interface calls the target a `room`. It represents a resource identifier in the synthetic model.
 
 ## Enterprise integration decisions
 
-A shared allocation service needs verified identity, tenant isolation for holds, a trusted clock and a retention policy for request keys. [Issue 8](https://github.com/shai-ar/enterprise-resource-allocation-architecture/issues/8) tracks atomic confirmation and cancellation across the two models. A hold currently cannot be converted to a durable allocation in one transaction.
+A shared allocation service needs verified identity, a trusted clock and a retention policy for request keys. The integrated lifecycle demonstrates atomic confirmation, cancellation and expiry for new databases, addressing part of [issue 8](https://github.com/shai-ar/enterprise-resource-allocation-architecture/issues/8). Legacy conversion, authenticated authorization and production deployment remain open. The standalone models are unchanged.
+
+Run `python domain_examples.py` for six synthetic travel, retail, cloud, healthcare administration, licensing and finance-operations examples. See the [domain mapping and limits](docs/adr-002-reservation-lifecycle.md#enterprise-application-map).
 
 Before selecting a deployment architecture, measure contention and recovery under expected load. Row-level locking can isolate independent resource pools. A transactional outbox can coordinate downstream events with local commits. Distributed failover, authentication and external delivery remain outside the tests.
 
