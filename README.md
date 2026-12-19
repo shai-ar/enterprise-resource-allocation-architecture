@@ -37,6 +37,10 @@ A shared allocation service needs verified identity, tenant isolation for holds,
 
 Before selecting a deployment architecture, measure contention and recovery under expected load. Row-level locking can isolate independent resource pools. A transactional outbox can coordinate downstream events with local commits. Distributed failover, authentication and external delivery remain outside the tests.
 
+## Integrated tenant-scoped lifecycle (review candidate)
+
+[Lifecycle implementation](lifecycle.py) · [Regression tests](test_lifecycle.py) · [ADR-002](docs/lifecycle.md). Run `python -m lifecycle_demo` for a synthetic hold, confirmation and expiry. The isolated v1 database rejects legacy schemas rather than guessing how to migrate identities. This candidate addresses issue #8; maintainer review and CI remain required. It does not modify the existing booking or holds databases.
+
 ## Responsible development
 
 [Rights notice](NOTICE.md) · [Security policy](SECURITY.md) · [Contribution policy](CONTRIBUTING.md) · [Credential-management policy](docs/credential-management.md).
