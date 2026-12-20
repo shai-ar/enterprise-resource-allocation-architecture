@@ -1,6 +1,7 @@
 """Tenant-scoped reservation lifecycle, using an isolated versioned SQLite store."""
 from contextlib import contextmanager, closing
 from dataclasses import dataclass
+from itertools import groupby
 import sqlite3
 
 SCHEMA_VERSION = 2
@@ -58,10 +59,11 @@ class Lifecycle:
         self.clock = clock
         with self._transaction() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            tables = {r[0] for r in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-            )}
-            if version == 0 and not tables:
+            objects = list(db.execute(
+                "SELECT type,name FROM sqlite_master WHERE name NOT GLOB 'sqlite_*'"
+            ))
+            tables = {name for kind, name in objects if kind == "table"}
+            if version == 0 and not objects:
                 db.execute("""CREATE TABLE pools(
                     tenant TEXT NOT NULL, resource TEXT NOT NULL,
                     capacity INTEGER NOT NULL CHECK(typeof(capacity)='integer' AND capacity>=0),
@@ -84,25 +86,115 @@ class Lifecycle:
                 version = 1
                 tables = {"pools", "requests", "journal"}
             if version == 1 and tables == {"pools", "requests", "journal"}:
+                # The migration replaces the journal table; do not silently discard
+                # application-defined views, triggers or journal-specific indexes.
+                if any(kind in ("view", "trigger") for kind, _ in objects):
+                    raise SchemaError("version-1 schema contains custom objects")
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                              "AND tbl_name='journal' AND sql IS NOT NULL").fetchone():
+                    raise SchemaError("version-1 journal has custom indexes")
+                self._check_schema(db, 1)
                 self._upgrade_v1(db)
-            elif version != SCHEMA_VERSION or tables != {"pools", "requests", "journal", "tenant_clock"}:
+            elif version == SCHEMA_VERSION and tables == {"pools", "requests", "journal", "tenant_clock"}:
+                self._check_schema(db, 2)
+            else:
                 raise SchemaError("unsupported or legacy database; use the explicit migration reference")
+
+    @staticmethod
+    def _check_schema(db, version):
+        """Validate columns/types, primary keys and composite foreign-key shape."""
+        definitions = {
+            "pools": (("tenant", "TEXT", 1), ("resource", "TEXT", 2),
+                      ("capacity", "INTEGER", 0), ("available", "INTEGER", 0)),
+            "requests": (("tenant", "TEXT", 1), ("request", "TEXT", 2),
+                         ("resource", "TEXT", 0), ("state", "TEXT", 0),
+                         ("expires", "INTEGER", 0)),
+            "journal": (("sequence", "INTEGER", 1), ("tenant", "TEXT", 0),
+                        ("request", "TEXT", 0), ("previous", "TEXT", 0),
+                        ("state", "TEXT", 0), ("delta", "INTEGER", 0), ("at", "INTEGER", 0)),
+        }
+        if version == 2:
+            definitions["requests"] += (("quantity", "INTEGER", 0),)
+            definitions["tenant_clock"] = (("tenant", "TEXT", 1), ("last", "INTEGER", 0))
+        foreign_keys = {
+            "requests": (("pools", "tenant", "tenant"), ("pools", "resource", "resource")),
+            "journal": (("requests", "tenant", "tenant"), ("requests", "request", "request")),
+        }
+        for table, expected in definitions.items():
+            actual = tuple(db.execute(
+                "SELECT name,upper(type),pk FROM pragma_table_xinfo(?) ORDER BY cid", (table,)
+            ))
+            if actual != expected:
+                raise SchemaError("incompatible lifecycle columns or keys")
+            keys = list(db.execute(
+                'SELECT id,seq,"table","from","to" FROM pragma_foreign_key_list(?) ORDER BY id,seq',
+                (table,)
+            ))
+            groups = tuple(tuple(row[2:] for row in rows) for _, rows in groupby(keys, lambda row: row[0]))
+            wanted = (foreign_keys[table],) if table in foreign_keys else ()
+            if groups != wanted:
+                raise SchemaError("incompatible lifecycle foreign keys")
+
+    @staticmethod
+    def _validate_v1_rows(db):
+        """Reject ambiguous/corrupt historical rows before modifying the schema."""
+        if db.execute("PRAGMA foreign_key_check").fetchone() or db.execute("""
+            SELECT 1 FROM journal j WHERE NOT EXISTS (
+                SELECT 1 FROM requests r WHERE r.tenant=j.tenant AND r.request=j.request
+            ) LIMIT 1
+        """).fetchone():
+            raise SchemaError("version-1 foreign-key or orphan journal violation")
+        try:
+            for tenant, resource, capacity, available in db.execute(
+                "SELECT tenant,resource,capacity,available FROM pools"
+            ):
+                identifier(tenant)
+                identifier(resource)
+                bounded_integer(capacity)
+                bounded_integer(available, 0, capacity)
+            rows = db.execute("""
+                SELECT r.tenant,r.request,r.resource,r.state,r.expires,
+                       j.sequence,j.previous,j.state,j.delta,j.at
+                FROM requests r LEFT JOIN journal j
+                  ON r.tenant=j.tenant AND r.request=j.request
+                ORDER BY r.tenant,r.request,j.sequence
+            """)
+            for key, records in groupby(rows, lambda row: row[:5]):
+                tenant, request, resource, state, expires = key
+                for value in (tenant, request, resource):
+                    identifier(value)
+                bounded_integer(expires)
+                if state not in STATES:
+                    raise ValueError("invalid state")
+                first = next(records)[5:]
+                seq, previous, event, delta, at = first
+                bounded_integer(seq, 1)
+                bounded_integer(at)
+                if (previous is not None or event != "HELD" or type(delta) is not int
+                        or delta != -1 or not 1 <= expires - at <= 3600):
+                    raise ValueError("invalid initial journal event")
+                second = next(records, None)
+                if state == "HELD":
+                    if second is not None:
+                        raise ValueError("unexpected terminal event")
+                    continue
+                if second is None or next(records, None) is not None:
+                    raise ValueError("missing or duplicate terminal event")
+                seq2, previous, event, delta, resolved = second[5:]
+                bounded_integer(seq2, seq + 1)
+                bounded_integer(resolved, at)
+                expected_delta = 0 if state == "CONFIRMED" else 1
+                if (previous != "HELD" or event != state or type(delta) is not int
+                        or delta != expected_delta
+                        or (resolved >= expires) != (state == "EXPIRED")):
+                    raise ValueError("invalid terminal journal event")
+        except (ValueError, TypeError) as exc:
+            raise SchemaError("invalid version-1 inventory or journal history") from exc
 
     @staticmethod
     def _upgrade_v1(db):
         """Atomic migration of the merged v1 schema; preserve every existing row."""
-        columns = {
-            "pools": ["tenant", "resource", "capacity", "available"],
-            "requests": ["tenant", "request", "resource", "state", "expires"],
-            "journal": ["sequence", "tenant", "request", "previous", "state", "delta", "at"],
-        }
-        for table, names in columns.items():
-            # The table names are constants; use the table-valued pragma to bind.
-            actual = [r[0] for r in db.execute("SELECT name FROM pragma_table_info(?) ORDER BY cid", (table,))]
-            if actual != names:
-                raise SchemaError("incompatible version-1 schema")
-        if db.execute("PRAGMA foreign_key_check").fetchone():
-            raise SchemaError("version-1 foreign-key violation")
+        Lifecycle._validate_v1_rows(db)
         mismatch = db.execute("""SELECT 1 FROM pools p LEFT JOIN requests r
              ON p.tenant=r.tenant AND p.resource=r.resource
              GROUP BY p.tenant,p.resource,p.capacity,p.available
@@ -133,6 +225,15 @@ class Lifecycle:
             db.execute("PRAGMA foreign_keys=ON")
             with db:
                 db.execute("BEGIN IMMEDIATE")
+                yield db
+
+    @contextmanager
+    def _read_transaction(self):
+        # A deferred transaction takes a consistent snapshot without occupying
+        # SQLite's single-writer reservation while a read is in progress.
+        with closing(sqlite3.connect(self.path, timeout=10)) as db:
+            with db:
+                db.execute("BEGIN")
                 yield db
 
     def _now(self, db, tenant):
@@ -232,18 +333,24 @@ class Lifecycle:
     def expire(self, tenant, resource):
         tenant, resource = map(identifier, (tenant, resource))
         with self._transaction() as db:
+            if db.execute("SELECT 1 FROM pools WHERE tenant=? AND resource=?",
+                          (tenant, resource)).fetchone() is None:
+                # Preserve the no-op sweep contract without creating a clock
+                # watermark for a pool that has never been seeded.
+                return 0
             return self._expire_pool(db, tenant, resource, self._now(db, tenant))
 
     def snapshot(self, tenant, resource):
         """One consistent read of capacity, availability and active obligations."""
         tenant, resource = map(identifier, (tenant, resource))
-        with self._transaction() as db:
+        with self._read_transaction() as db:
             pool = db.execute("SELECT capacity,available FROM pools WHERE tenant=? AND resource=?",
                               (tenant, resource)).fetchone()
             if pool is None:
                 raise NotFound("resource not found")
             counts = dict(db.execute("""SELECT state,sum(quantity) FROM requests
-                                        WHERE tenant=? AND resource=? GROUP BY state""",
+                                        WHERE tenant=? AND resource=?
+                                          AND state IN ('HELD','CONFIRMED') GROUP BY state""",
                                      (tenant, resource)))
             held, confirmed = counts.get("HELD", 0), counts.get("CONFIRMED", 0)
             return {"capacity": pool[0], "available": pool[1], "held": held,
@@ -251,7 +358,7 @@ class Lifecycle:
 
     def history(self, tenant, request):
         tenant, request = map(identifier, (tenant, request))
-        with self._transaction() as db:
+        with self._read_transaction() as db:
             if self._get(db, tenant, request) is None:
                 raise NotFound("reservation not found")
             return db.execute("""SELECT previous,state,delta,at FROM journal
