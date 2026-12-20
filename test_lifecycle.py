@@ -20,7 +20,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_schema_version_and_legacy_refusal(self):
         with sqlite3.connect(self.path) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
         legacy = str(Path(self.tmp.name) / "legacy.db")
         with sqlite3.connect(legacy) as db:
             db.execute("CREATE TABLE inventory(tenant, available)")
