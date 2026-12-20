@@ -14,7 +14,7 @@ def _read(path, expected):
         if db.execute("PRAGMA user_version").fetchone()[0] != 0:
             raise SchemaError("expected standalone version-0 source")
         tables = {r[0] for r in db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")}
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'")}
         if tables != set(expected):
             raise SchemaError("unexpected legacy tables")
         for table, columns in expected.items():
